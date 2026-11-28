@@ -53,7 +53,7 @@ def ensure_ytdlp_ejs():
 
         missing = []
         if find_spec('yt_dlp_ejs') is None:
-            missing.append('yt-dlp-ejs')
+            missing.extend(['yt-dlp', 'yt-dlp-ejs'])
         if not _has_supported_js_runtime():
             missing.append('deno')
 
@@ -61,19 +61,24 @@ def ensure_ytdlp_ejs():
             return
 
         LOGGER.info(f"Installing missing yt-dlp EJS dependencies: {', '.join(missing)}")
-        cmd = (
-            ['uv', 'pip', 'install', '--system', '-q', *missing]
-            if which('uv')
-            else [py_executable, '-m', 'pip', 'install', '--no-cache-dir', '--retries', '1', '-q', *missing]
-        )
-        try:
-            res = srun(cmd, capture_output=True, text=True, timeout=60)
-            if res.returncode != 0:
-                LOGGER.warning(f"Failed to install yt-dlp EJS dependencies ({missing}): {res.stderr.strip()}")
+        installed = False
+        if which('uv'):
+            try:
+                res = srun(['uv', 'pip', 'install', '--system', '-U', '--prerelease=allow', '-q', *missing], capture_output=True, text=True, timeout=60)
+                installed = res.returncode == 0
+                if not installed:
+                    LOGGER.warning(f"uv install failed ({missing}): {res.stderr.strip()}")
+            except Exception as err:
+                LOGGER.warning(f"Error running uv for yt-dlp EJS ({missing}): {err}")
+        if not installed:
+            try:
+                res = srun([py_executable, '-m', 'pip', 'install', '--no-cache-dir', '-U', '--pre', '--retries', '1', '-q', *missing], capture_output=True, text=True, timeout=60)
+                if res.returncode != 0:
+                    LOGGER.warning(f"Failed to install yt-dlp EJS dependencies ({missing}): {res.stderr.strip()}")
+                    return
+            except Exception as err:
+                LOGGER.warning(f"Error installing yt-dlp EJS dependencies ({missing}): {err}")
                 return
-        except Exception as err:
-            LOGGER.warning(f"Error installing yt-dlp EJS dependencies ({missing}): {err}")
-            return
 
         if find_spec('yt_dlp_ejs') is not None:
             try:
@@ -130,6 +135,42 @@ def resolve_impersonate_target(target_str="chrome"):
     return None
 
 
+def get_cookie_file(user_dict):
+    if not user_dict.get("USE_DEFAULT_COOKIE", False):
+        usr_cookie = user_dict.get("USER_COOKIE_FILE", "")
+        if usr_cookie and ospath.exists(usr_cookie):
+            return usr_cookie
+    return "cookies.txt"
+
+
+def is_youtube_url(link):
+    return bool(link and re_search(r'(?:youtube\.com|youtu\.be|music\.youtube\.com)', link))
+
+
+def should_retry_tv_js_variant(link, error, options):
+    if not is_youtube_url(link):
+        return False
+    ext_args = options.get('extractor_args') or {}
+    if 'youtube' in ext_args:
+        return False
+    err = str(error).lower()
+    return (
+        'requested format is not available' in err
+        or 'addonisposecallback' in err
+        or 'addondisposecallback' in err
+        or 'only images are available' in err
+        or 'no video formats found' in err
+    )
+
+
+def with_tv_js_variant(options):
+    new_opts = dict(options)
+    ext_args = dict(new_opts.get('extractor_args') or {})
+    ext_args['youtube'] = {'player_js_variant': ['tv']}
+    new_opts['extractor_args'] = ext_args
+    return new_opts
+
+
 def get_base_ytdlp_options(cookiefile="cookies.txt"):
     ensure_ytdlp_ejs()
 
@@ -146,25 +187,6 @@ def get_base_ytdlp_options(cookiefile="cookies.txt"):
         'writethumbnail': True,
         'trim_file_name': 220,
         'ffmpeg_location': ffmpeg_location,
-        'concurrent_fragments': 8,
-        'socket_timeout': 30,
-        'downloader': {
-            "http": "aria2c",
-            "https": "aria2c",
-        },
-        'downloader_args': {
-            "aria2c": [
-                "-x16",
-                "-k1M",
-                "-s16",
-                "--max-tries=5",
-                "--retry-wait=3",
-            ],
-        },
-        'extractor_args': {
-            "youtubetab": {"skip": ["webpage"]},
-        },
-        'hls_use_mpegts': True,
         'fragment_retries': 10,
         'retries': 10,
         'retry_sleep_functions': {'http': lambda n: 3,
@@ -185,9 +207,6 @@ def get_base_ytdlp_options(cookiefile="cookies.txt"):
 
     if cookiefile and ospath.isfile(cookiefile) and ospath.getsize(cookiefile) > 0:
         options['cookiefile'] = cookiefile
-
-    if impersonate_target := resolve_impersonate_target("chrome"):
-        options['impersonate'] = impersonate_target
 
     return options
 
@@ -234,14 +253,8 @@ class YoutubeDLHelper:
         
         # User Cookie Implementation from custom repo
         user_dict = getattr(self.__listener, 'user_dict', {})
-        cookie_to_use = (
-            usr_cookie
-            if not user_dict.get("USE_DEFAULT_COOKIE", False)
-            and (usr_cookie := user_dict.get("USER_COOKIE_FILE", ""))
-            and ospath.exists(usr_cookie)
-            else "cookies.txt"
-        )
-        
+        cookie_to_use = get_cookie_file(user_dict)
+
         self.opts = get_base_ytdlp_options(cookie_to_use)
         self.opts.update({'progress_hooks': [self.__onDownloadProgress],
                           'logger': MyLogger(self)})
@@ -307,13 +320,26 @@ class YoutubeDLHelper:
     def extractMetaData(self, link, name):
         if link.startswith(('rtmp', 'mms', 'rstp', 'rtmps')):
             self.opts['external_downloader'] = 'ffmpeg'
-        with YoutubeDL(self.opts) as ydl:
-            try:
+        try:
+            with YoutubeDL(self.opts) as ydl:
                 result = ydl.extract_info(link, download=False)
                 if result is None:
                     raise ValueError('Info result is None')
-            except Exception as e:
+        except Exception as e:
+            if should_retry_tv_js_variant(link, e, self.opts):
+                LOGGER.warning(f"Retrying YouTube metadata extraction with player_js_variant=tv due to: {e}")
+                self.opts = with_tv_js_variant(self.opts)
+                try:
+                    with YoutubeDL(self.opts) as ydl:
+                        result = ydl.extract_info(link, download=False)
+                        if result is None:
+                            raise ValueError('Info result is None')
+                except Exception as retry_err:
+                    return self.__onDownloadError(str(retry_err))
+            else:
                 return self.__onDownloadError(str(e))
+
+        with YoutubeDL(self.opts) as ydl:
             if self.is_playlist:
                 self.playlist_count = result.get('playlist_count', 0)
             if 'entries' in result:
@@ -321,7 +347,9 @@ class YoutubeDLHelper:
                 for entry in result['entries']:
                     if not entry:
                         continue
-                    elif 'filesize_approx' in entry:
+                    if entry.get('ext') == 'unknown_video':
+                        entry['ext'] = 'mp4'
+                    if 'filesize_approx' in entry:
                         self.__size += entry.get('filesize_approx', 0) or 0
                     elif 'filesize' in entry:
                         self.__size += entry.get('filesize', 0) or 0
@@ -332,6 +360,8 @@ class YoutubeDLHelper:
                         if not self.__ext:
                             self.__ext = ext
             else:
+                if result.get('ext') == 'unknown_video':
+                    result['ext'] = 'mp4'
                 outtmpl_ = '%(title,fulltitle,alt_title)s%(season_number& |)s%(season_number&S|)s%(season_number|)02d%(episode_number&E|)s%(episode_number|)02d%(height& |)s%(height|)s%(height&p|)s%(fps|)s%(fps&fps|)s%(tbr& |)s%(tbr|)d.%(ext)s'
                 realName = ydl.prepare_filename(result, outtmpl=outtmpl_)
                 ext = ospath.splitext(realName)[-1]
@@ -357,13 +387,27 @@ class YoutubeDLHelper:
                 try:
                     ydl.download([link])
                 except DownloadError as e:
-                    if not self.__is_cancelled:
-                        if self.__is_embed_thumbnail_error(e):
-                            LOGGER.warning(f"Ignoring failed yt-dlp thumbnail embedding after download: {e}")
-                        else:
-                            self.__onDownloadError(str(e))
-                            return
+                    if self.__is_cancelled:
+                        return
+                    if self.__is_embed_thumbnail_error(e):
+                        LOGGER.warning(f"Ignoring failed yt-dlp thumbnail embedding after download: {e}")
+                    elif should_retry_tv_js_variant(link, e, self.opts):
+                        LOGGER.warning(f"Retrying YouTube download with player_js_variant=tv due to: {e}")
+                        self.opts = with_tv_js_variant(self.opts)
+                        try:
+                            with YoutubeDL(self.opts) as retry_ydl:
+                                retry_ydl.download([link])
+                        except DownloadError as retry_err:
+                            if not self.__is_cancelled:
+                                if self.__is_embed_thumbnail_error(retry_err):
+                                    LOGGER.warning(f"Ignoring failed yt-dlp thumbnail embedding after download: {retry_err}")
+                                else:
+                                    self.__onDownloadError(str(retry_err))
+                                    return
+                            else:
+                                return
                     else:
+                        self.__onDownloadError(str(e))
                         return
             
             if self.is_playlist and (not ospath.exists(path) or len(listdir(path)) == 0):
