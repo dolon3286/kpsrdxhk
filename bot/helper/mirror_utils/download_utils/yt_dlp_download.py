@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
+from importlib.util import find_spec
 from os import path as ospath, listdir
 from shutil import which
 from secrets import token_hex
+from subprocess import run as srun
+from sys import executable as py_executable
+from threading import Lock
 from logging import getLogger
 from yt_dlp import YoutubeDL, DownloadError
 from re import search as re_search
@@ -14,6 +18,98 @@ from bot.helper.ext_utils.bot_utils import sync_to_async, async_to_sync
 from bot.helper.ext_utils.task_manager import is_queued, stop_duplicate_check, limit_checker
 
 LOGGER = getLogger(__name__)
+_EJS_LOCK = Lock()
+_EJS_CHECKED = False
+
+
+def _has_supported_js_runtime():
+    """Return True if at least one yt-dlp supported JS runtime (deno/node/bun/quickjs) is available."""
+    try:
+        from yt_dlp.utils._jsruntime import BunJsRuntime, DenoJsRuntime, NodeJsRuntime, QuickJsRuntime
+        for cls in (DenoJsRuntime, NodeJsRuntime, BunJsRuntime, QuickJsRuntime):
+            info = cls().info
+            if info and info.supported:
+                return True
+    except Exception:
+        pass
+    try:
+        import deno
+        if deno.find_deno_bin():
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def ensure_ytdlp_ejs():
+    """Ensure yt-dlp-ejs and a supported JS runtime (deno) are available for YouTube EJS challenges."""
+    global _EJS_CHECKED
+    if _EJS_CHECKED:
+        return
+    with _EJS_LOCK:
+        if _EJS_CHECKED:
+            return
+        _EJS_CHECKED = True
+
+        missing = []
+        if find_spec('yt_dlp_ejs') is None:
+            missing.append('yt-dlp-ejs')
+        if not _has_supported_js_runtime():
+            missing.append('deno')
+
+        if not missing:
+            return
+
+        LOGGER.info(f"Installing missing yt-dlp EJS dependencies: {', '.join(missing)}")
+        cmd = (
+            ['uv', 'pip', 'install', '--system', '-q', *missing]
+            if which('uv')
+            else [py_executable, '-m', 'pip', 'install', '--no-cache-dir', '--retries', '1', '-q', *missing]
+        )
+        try:
+            res = srun(cmd, capture_output=True, text=True, timeout=60)
+            if res.returncode != 0:
+                LOGGER.warning(f"Failed to install yt-dlp EJS dependencies ({missing}): {res.stderr.strip()}")
+                return
+        except Exception as err:
+            LOGGER.warning(f"Error installing yt-dlp EJS dependencies ({missing}): {err}")
+            return
+
+        if find_spec('yt_dlp_ejs') is not None:
+            try:
+                import yt_dlp.dependencies as ytdlp_deps
+                import yt_dlp.extractor.youtube.jsc._builtin.ejs as ytdlp_ejs_mod
+                import yt_dlp_ejs
+                import yt_dlp_ejs.yt.solver
+
+                ytdlp_deps.yt_dlp_ejs = yt_dlp_ejs
+                ytdlp_ejs_mod._has_ejs = yt_dlp_ejs
+                ytdlp_ejs_mod.yt_dlp_ejs = yt_dlp_ejs
+            except Exception as err:
+                LOGGER.warning(f"Installed yt-dlp-ejs but could not refresh in-memory module: {err}")
+
+
+def _get_js_runtimes_option():
+    """Build yt-dlp js_runtimes config enabling deno, node, bun, and quickjs."""
+    runtimes = {}
+    deno_cfg = {}
+    try:
+        import deno
+        if deno_bin := deno.find_deno_bin():
+            deno_cfg = {'path': deno_bin}
+    except Exception:
+        pass
+
+    try:
+        from yt_dlp.YoutubeDL import supported_js_runtimes
+        supported = supported_js_runtimes.value.keys()
+    except Exception:
+        supported = ('deno', 'node', 'bun', 'quickjs')
+
+    for rt in ('deno', 'node', 'bun', 'quickjs'):
+        if rt in supported:
+            runtimes[rt] = deno_cfg if rt == 'deno' else {}
+    return runtimes
 
 
 def resolve_impersonate_target(target_str="chrome"):
@@ -35,6 +131,8 @@ def resolve_impersonate_target(target_str="chrome"):
 
 
 def get_base_ytdlp_options(cookiefile="cookies.txt"):
+    ensure_ytdlp_ejs()
+
     ffmpeg_bin = bot_cache.get('pkgs', ['', '', 'ffmpeg'])[2] if len(bot_cache.get('pkgs', [])) > 2 else 'ffmpeg'
     ffmpeg_location = which(ffmpeg_bin) or which('ffmpeg') or f"/bin/{ffmpeg_bin}"
 
@@ -74,6 +172,16 @@ def get_base_ytdlp_options(cookiefile="cookies.txt"):
                                   'file_access': lambda n: 3,
                                   'extractor': lambda n: 3}
     }
+
+    if js_runtimes := _get_js_runtimes_option():
+        options['js_runtimes'] = js_runtimes
+
+    try:
+        from yt_dlp.YoutubeDL import supported_remote_components
+        if supported_remote := [rc for rc in ('ejs:github', 'ejs:npm') if rc in supported_remote_components.value]:
+            options['remote_components'] = supported_remote
+    except Exception:
+        pass
 
     if cookiefile and ospath.isfile(cookiefile) and ospath.getsize(cookiefile) > 0:
         options['cookiefile'] = cookiefile
