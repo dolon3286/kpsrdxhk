@@ -20,7 +20,7 @@ from bot.helper.ext_utils.bot_utils import extra_btns, sync_to_async, get_readab
 from bot.helper.ext_utils.fs_utils import get_base_name, get_path_size, clean_download, clean_target, \
     is_first_archive_split, is_archive, is_archive_split, join_files
 from bot.helper.ext_utils.ffmpeg import edit_metadata, edit_attachment
-from bot.helper.ext_utils.leech_utils import split_file, format_filename, get_document_type
+from bot.helper.ext_utils.leech_utils import split_file, format_filename, get_document_type, auto_zip_images
 from bot.helper.ext_utils.exceptions import NotSupportedExtractionArchive
 from bot.helper.ext_utils.task_manager import start_from_queued
 from bot.helper.mirror_utils.status_utils.extract_status import ExtractStatus
@@ -360,12 +360,18 @@ class MirrorLeechListener:
         if not self.compress and not self.extract:
             up_path = dl_path
 
-        up_dir, up_name = up_path.rsplit('/', 1)
+        up_dir, up_name = ospath.split(up_path)
         size = await get_path_size(up_dir)
         if self.isLeech:
             m_size = []
             o_files = []
             if not self.compress:
+                ok, up_path, up_dir, up_name = await auto_zip_images(
+                    self, up_path, up_dir, up_name, size, gid, m_size, o_files
+                )
+                if not ok:
+                    return
+                size = await get_path_size(up_dir)
                 checked = False
                 LEECH_SPLIT_SIZE = user_dict.get(
                     'split_size', False) or config_dict['LEECH_SPLIT_SIZE']
@@ -373,6 +379,8 @@ class MirrorLeechListener:
                     for file_ in files:
                         f_path = ospath.join(dirpath, file_)
                         f_size = await aiopath.getsize(f_path)
+                        if self.seed and file_ in o_files and f_size in m_size:
+                            continue
                         if f_size > LEECH_SPLIT_SIZE:
                             if not checked:
                                 checked = True
