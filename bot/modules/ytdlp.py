@@ -5,7 +5,6 @@ from pyrogram.filters import command, regex, user
 from asyncio import sleep, wait_for, Event, wrap_future
 from aiohttp import ClientSession
 from aiofiles.os import path as aiopath
-from yt_dlp import YoutubeDL
 from functools import partial
 from time import time
 from ast import literal_eval
@@ -16,6 +15,7 @@ from bot.helper.telegram_helper.message_utils import sendMessage, editMessage, d
 from bot.helper.telegram_helper.button_build import ButtonMaker
 from bot.helper.ext_utils.bot_utils import get_readable_file_size, fetch_user_tds, fetch_user_dumps, is_url, is_gdrive_link, new_task, sync_to_async, is_rclone_path, new_thread, get_readable_time, arg_parser
 from bot.helper.mirror_utils.download_utils.yt_dlp_download import YoutubeDLHelper, get_base_ytdlp_options, resolve_impersonate_target
+from yt_dlp import YoutubeDL
 from bot.helper.mirror_utils.rclone_utils.list import RcloneList
 from bot.helper.telegram_helper.bot_commands import BotCommands
 from bot.helper.mirror_utils.upload_utils.gdriveTools import GoogleDriveHelper
