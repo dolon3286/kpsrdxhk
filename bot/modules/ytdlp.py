@@ -15,7 +15,7 @@ from bot.helper.ext_utils.task_manager import task_utils
 from bot.helper.telegram_helper.message_utils import sendMessage, editMessage, deleteMessage, auto_delete_message, delete_links, open_category_btns, open_dump_btns
 from bot.helper.telegram_helper.button_build import ButtonMaker
 from bot.helper.ext_utils.bot_utils import get_readable_file_size, fetch_user_tds, fetch_user_dumps, is_url, is_gdrive_link, new_task, sync_to_async, is_rclone_path, new_thread, get_readable_time, arg_parser
-from bot.helper.mirror_utils.download_utils.yt_dlp_download import YoutubeDLHelper, get_base_ytdlp_options
+from bot.helper.mirror_utils.download_utils.yt_dlp_download import YoutubeDLHelper, get_base_ytdlp_options, resolve_impersonate_target
 from bot.helper.mirror_utils.rclone_utils.list import RcloneList
 from bot.helper.telegram_helper.bot_commands import BotCommands
 from bot.helper.mirror_utils.upload_utils.gdriveTools import GoogleDriveHelper
@@ -534,6 +534,8 @@ async def _ytdl(client, message, isLeech=False, sameDir=None, bulk=[]):
     if opt:
         yt_opt = opt.split('|')
         for ytopt in yt_opt:
+            if not ytopt or ':' not in ytopt:
+                continue
             key, value = map(str.strip, ytopt.split(':', 1))
             if key in ["postprocessors", "download_ranges"]:
                 continue
@@ -556,6 +558,12 @@ async def _ytdl(client, message, isLeech=False, sameDir=None, bulk=[]):
                 value = False
             elif value.startswith(('{', '[', '(')) and value.endswith(('}', ']', ')')):
                 value = eval(value)
+            if key == 'impersonate':
+                if target := resolve_impersonate_target(value):
+                    options[key] = target
+                else:
+                    LOGGER.warning(f"Ignoring unavailable yt-dlp impersonate target: {value}")
+                continue
             options[key] = value
 
     options['playlist_items'] = '0'
