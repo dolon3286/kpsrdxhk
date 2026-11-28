@@ -14,7 +14,7 @@ from bot.helper.ext_utils.task_manager import task_utils
 from bot.helper.telegram_helper.message_utils import sendMessage, editMessage, deleteMessage, auto_delete_message, delete_links, open_category_btns, open_dump_btns
 from bot.helper.telegram_helper.button_build import ButtonMaker
 from bot.helper.ext_utils.bot_utils import get_readable_file_size, fetch_user_tds, fetch_user_dumps, is_url, is_gdrive_link, new_task, sync_to_async, is_rclone_path, new_thread, get_readable_time, arg_parser
-from bot.helper.mirror_utils.download_utils.yt_dlp_download import YoutubeDLHelper, get_base_ytdlp_options, resolve_impersonate_target
+from bot.helper.mirror_utils.download_utils.yt_dlp_download import YoutubeDLHelper, get_base_ytdlp_options, get_cookie_file, resolve_impersonate_target, should_retry_tv_js_variant, with_tv_js_variant
 from yt_dlp import YoutubeDL
 from bot.helper.mirror_utils.rclone_utils.list import RcloneList
 from bot.helper.telegram_helper.bot_commands import BotCommands
@@ -225,11 +225,21 @@ class YtSelection:
         await editMessage(self.__reply_to, msg, subbuttons)
 
 def extract_info(link, options):
-    with YoutubeDL(options) as ydl:
-        result = ydl.extract_info(link, download=False)
-        if result is None:
-            raise ValueError('Info result is None')
-        return result
+    try:
+        with YoutubeDL(options) as ydl:
+            result = ydl.extract_info(link, download=False)
+            if result is None:
+                raise ValueError('Info result is None')
+            return result
+    except Exception as e:
+        if should_retry_tv_js_variant(link, e, options):
+            LOGGER.warning(f"Retrying YouTube extract_info with player_js_variant=tv due to: {e}")
+            with YoutubeDL(with_tv_js_variant(options)) as ydl:
+                result = ydl.extract_info(link, download=False)
+                if result is None:
+                    raise ValueError('Info result is None')
+                return result
+        raise
 
 
 async def _mdisk(link, name):
@@ -521,14 +531,8 @@ async def _ytdl(client, message, isLeech=False, sameDir=None, bulk=[]):
         name, link = await _mdisk(link, name)
 
     # User Cookie implementation applied dynamically to options
-    cookie_to_use = (
-        usr_cookie
-        if not user_dict.get("USE_DEFAULT_COOKIE", False)
-        and (usr_cookie := user_dict.get("USER_COOKIE_FILE", ""))
-        and os.path.exists(usr_cookie)
-        else "cookies.txt"
-    )
-    
+    cookie_to_use = get_cookie_file(user_dict)
+
     options = get_base_ytdlp_options(cookie_to_use)
     
     if opt:
