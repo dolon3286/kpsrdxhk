@@ -3,16 +3,18 @@ from time import strftime, gmtime, time
 from re import IGNORECASE, sub as re_sub, search as re_search
 from shlex import split as ssplit
 from natsort import natsorted
-from os import path as ospath
-from aiofiles.os import remove as aioremove, path as aiopath, mkdir, makedirs, listdir
+from os import path as ospath, walk
+from zipfile import ZipFile, ZIP_STORED
+from aiofiles.os import remove as aioremove, path as aiopath, mkdir, makedirs, listdir, rmdir
 from aioshutil import rmtree as aiormtree
 from contextlib import suppress
 from asyncio import create_subprocess_exec, create_task, gather, Semaphore
 from asyncio.subprocess import PIPE
+from magic import Magic
 from telegraph import upload_file
 from langcodes import Language
 
-from bot import bot_cache, LOGGER, MAX_SPLIT_SIZE, config_dict, user_data
+from bot import bot_cache, LOGGER, MAX_SPLIT_SIZE, config_dict, user_data, GLOBAL_EXTENSION_FILTER, download_dict, download_dict_lock
 from bot.modules.mediainfo import parseinfo
 from bot.helper.ext_utils.bot_utils import cmd_exec, sync_to_async, get_readable_file_size, get_readable_time
 from bot.helper.ext_utils.fs_utils import ARCH_EXT, get_mime_type
@@ -366,3 +368,132 @@ def get_md5_hash(up_path):
         for byte_block in iter(lambda: f.read(4096), b""):
             md5_hash.update(byte_block)
         return md5_hash.hexdigest()
+
+
+def scan_images_for_auto_zip(up_dir):
+    """Scan up_dir and partition valid non-empty files into (image_files, other_files)."""
+    mime = Magic(mime=True)
+    ext_filter = tuple(GLOBAL_EXTENSION_FILTER)
+    arch_ext = tuple(ARCH_EXT)
+    image_files = []
+    other_files = []
+
+    for dirpath, dirs, files in walk(up_dir):
+        dirs[:] = natsorted(d for d in dirs if d not in ('yt-dlp-thumb', 'splited_files_mltb', 'copied_mltb'))
+        for file_ in natsorted(files):
+            file_path = ospath.join(dirpath, file_)
+            if not ospath.isfile(file_path):
+                continue
+            lower_name = file_.lower()
+            if ext_filter and lower_name.endswith(ext_filter):
+                continue
+            f_size = ospath.getsize(file_path)
+            if f_size == 0:
+                continue
+            if lower_name.endswith(arch_ext) or re_search(r'.+(\.|_)(rar|7z|zip|bin)(\.0*\d+)?$', file_, IGNORECASE):
+                other_files.append((file_path, file_, f_size))
+                continue
+            try:
+                mime_type = mime.from_file(file_path) or ''
+            except Exception:
+                mime_type = ''
+            if mime_type.startswith('image'):
+                image_files.append((file_path, file_, f_size))
+            else:
+                other_files.append((file_path, file_, f_size))
+    return image_files, other_files
+
+
+def _build_images_zip(zip_path, base_dir, image_files, cancel_check=None):
+    """Write all image_files into zip_path using relative paths; aborts cleanly if cancelled."""
+    try:
+        with ZipFile(zip_path, 'w', compression=ZIP_STORED, allowZip64=True) as zf:
+            for file_path, _, _ in image_files:
+                if cancel_check and cancel_check():
+                    return False
+                arcname = ospath.relpath(file_path, base_dir)
+                zf.write(file_path, arcname=arcname)
+        return True
+    except Exception:
+        with suppress(Exception):
+            if ospath.exists(zip_path):
+                from os import remove as osremove
+                osremove(zip_path)
+        raise
+
+
+async def auto_zip_images(listener, up_path, up_dir, up_name, size, gid, m_size, o_files):
+    """Zip all images in up_dir into a single archive before Telegram upload to prevent FloodWait."""
+    if not config_dict.get('AUTO_ZIP_IMAGES', True):
+        return True, up_path, up_dir, up_name
+
+    image_files, other_files = await sync_to_async(scan_images_for_auto_zip, up_dir)
+    if not image_files:
+        return True, up_path, up_dir, up_name
+
+    is_dir = await aiopath.isdir(up_path)
+    base_name = up_name if is_dir else ospath.splitext(up_name)[0]
+    if not base_name:
+        base_name = "images"
+    zip_name = f"{base_name}.zip" if not other_files else f"{base_name}_images.zip"
+
+    keep_originals = bool(listener.seed and not listener.newDir)
+    if keep_originals:
+        if not other_files:
+            listener.newDir = f"{listener.dir}10000"
+            await makedirs(listener.newDir, exist_ok=True)
+            target_dir = listener.newDir
+            status_size = sum(s for _, _, s in image_files)
+        else:
+            target_dir = ospath.join(up_dir, "copied_mltb")
+            await makedirs(target_dir, exist_ok=True)
+            status_size = size
+    else:
+        target_dir = up_dir
+        status_size = size
+
+    zip_path = ospath.join(target_dir, zip_name)
+    if await aiopath.exists(zip_path):
+        zip_name = f"{ospath.splitext(zip_name)[0]}_{int(time())}.zip"
+        zip_path = ospath.join(target_dir, zip_name)
+
+    from bot.helper.mirror_utils.status_utils.zip_status import ZipStatus
+    async with download_dict_lock:
+        download_dict[listener.uid] = ZipStatus(zip_name, status_size, gid, listener)
+
+    LOGGER.info(f"Auto Zipping {len(image_files)} images into {zip_path}")
+    completed = await sync_to_async(
+        _build_images_zip,
+        zip_path,
+        up_dir,
+        image_files,
+        lambda: listener.suproc == 'cancelled',
+    )
+    if not completed or listener.suproc == 'cancelled':
+        if await aiopath.exists(zip_path):
+            await aioremove(zip_path)
+        return False, up_path, up_dir, up_name
+
+    if keep_originals:
+        if not other_files:
+            up_path = zip_path
+            up_dir = listener.newDir
+            up_name = zip_name
+        else:
+            for _, file_, f_size in image_files:
+                o_files.append(file_)
+                m_size.append(f_size)
+    else:
+        for file_path, _, _ in image_files:
+            if await aiopath.exists(file_path):
+                await aioremove(file_path)
+        for dirpath, _, _ in await sync_to_async(walk, up_dir, topdown=False):
+            if dirpath == up_dir or ospath.basename(dirpath) == 'yt-dlp-thumb':
+                continue
+            if not await listdir(dirpath):
+                await rmdir(dirpath)
+        if not other_files or (not is_dir and not await aiopath.exists(up_path)):
+            up_path = zip_path
+            up_name = zip_name
+
+    return True, up_path, up_dir, up_name
