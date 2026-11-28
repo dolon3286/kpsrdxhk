@@ -1,6 +1,9 @@
+from importlib.util import find_spec
 from logging import FileHandler, StreamHandler, INFO, basicConfig, error as log_error, info as log_info
 from os import path as ospath, environ, remove
+from shutil import which
 from subprocess import run as srun, call as scall
+from sys import executable as py_executable
 from pkg_resources import working_set
 from requests import get as rget
 from dotenv import load_dotenv, dotenv_values
@@ -85,3 +88,28 @@ if UPSTREAM_REPO is not None:
     else:
         log_error('Something went Wrong ! Retry or Ask Support !')
     log_info(f'UPSTREAM_REPO: {UPSTREAM_REPO} | UPSTREAM_BRANCH: {UPSTREAM_BRANCH}')
+
+# Ensure yt-dlp-ejs and a supported JS runtime (deno) are installed for YouTube EJS challenges
+def _has_js_runtime():
+    try:
+        from yt_dlp.utils._jsruntime import BunJsRuntime, DenoJsRuntime, NodeJsRuntime, QuickJsRuntime
+        for cls in (DenoJsRuntime, NodeJsRuntime, BunJsRuntime, QuickJsRuntime):
+            info = cls().info
+            if info and info.supported:
+                return True
+    except Exception:
+        pass
+    return find_spec('deno') is not None
+
+
+missing_ejs_pkgs = []
+if find_spec('yt_dlp_ejs') is None:
+    missing_ejs_pkgs.append('yt-dlp-ejs')
+if not _has_js_runtime():
+    missing_ejs_pkgs.append('deno')
+if missing_ejs_pkgs:
+    log_info(f"Installing yt-dlp EJS dependencies: {', '.join(missing_ejs_pkgs)}")
+    if which('uv'):
+        srun(['uv', 'pip', 'install', '--system', '-q', *missing_ejs_pkgs], timeout=60)
+    else:
+        srun([py_executable, '-m', 'pip', 'install', '--no-cache-dir', '--retries', '1', '-q', *missing_ejs_pkgs], timeout=60)
