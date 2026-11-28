@@ -102,14 +102,13 @@ def _has_js_runtime():
     return find_spec('deno') is not None
 
 
-missing_ejs_pkgs = []
-if find_spec('yt_dlp_ejs') is None:
-    missing_ejs_pkgs.append('yt-dlp-ejs')
+ejs_upgrade_pkgs = ['yt-dlp', 'yt-dlp-ejs']
 if not _has_js_runtime():
-    missing_ejs_pkgs.append('deno')
-if missing_ejs_pkgs:
-    log_info(f"Installing yt-dlp EJS dependencies: {', '.join(missing_ejs_pkgs)}")
-    if which('uv'):
-        srun(['uv', 'pip', 'install', '--system', '-q', *missing_ejs_pkgs], timeout=60)
-    else:
-        srun([py_executable, '-m', 'pip', 'install', '--no-cache-dir', '--retries', '1', '-q', *missing_ejs_pkgs], timeout=60)
+    ejs_upgrade_pkgs.append('deno')
+log_info(f"Ensuring latest yt-dlp EJS dependencies: {', '.join(ejs_upgrade_pkgs)}")
+upgraded = False
+if which('uv'):
+    res = srun(['uv', 'pip', 'install', '--system', '-U', '--prerelease=allow', '-q', *ejs_upgrade_pkgs], timeout=90)
+    upgraded = res.returncode == 0
+if not upgraded:
+    srun([py_executable, '-m', 'pip', 'install', '--no-cache-dir', '-U', '--pre', '--retries', '1', '-q', *ejs_upgrade_pkgs], timeout=90)
