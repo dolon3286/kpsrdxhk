@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 from os import path as ospath, listdir
+from shutil import which
 from secrets import token_hex
 from logging import getLogger
 from yt_dlp import YoutubeDL, DownloadError
@@ -14,10 +15,31 @@ from bot.helper.ext_utils.task_manager import is_queued, stop_duplicate_check, l
 
 LOGGER = getLogger(__name__)
 
+
+def resolve_impersonate_target(target_str="chrome"):
+    """Return an ImpersonateTarget only if an available request handler supports it."""
+    if not target_str:
+        return None
+    try:
+        import yt_dlp.networking  # noqa: F401
+        from yt_dlp.networking.common import _REQUEST_HANDLERS
+        from yt_dlp.networking.impersonate import ImpersonateRequestHandler, ImpersonateTarget
+
+        target = target_str if isinstance(target_str, ImpersonateTarget) else ImpersonateTarget.from_str(str(target_str))
+        for rh in _REQUEST_HANDLERS.values():
+            if issubclass(rh, ImpersonateRequestHandler) and any(target in st for st in rh.supported_targets):
+                return target
+    except Exception:
+        pass
+    return None
+
+
 def get_base_ytdlp_options(cookiefile="cookies.txt"):
+    ffmpeg_bin = bot_cache.get('pkgs', ['', '', 'ffmpeg'])[2] if len(bot_cache.get('pkgs', [])) > 2 else 'ffmpeg'
+    ffmpeg_location = which(ffmpeg_bin) or which('ffmpeg') or f"/bin/{ffmpeg_bin}"
+
     options = {
         'usenetrc': True,
-        'cookiefile': cookiefile,
         'allow_multiple_video_streams': True,
         'allow_multiple_audio_streams': True,
         'noprogress': True,
@@ -25,7 +47,7 @@ def get_base_ytdlp_options(cookiefile="cookies.txt"):
         'overwrites': True,
         'writethumbnail': True,
         'trim_file_name': 220,
-        'ffmpeg_location': f"/bin/{bot_cache['pkgs'][2]}",
+        'ffmpeg_location': ffmpeg_location,
         'concurrent_fragments': 8,
         'socket_timeout': 30,
         'downloader': {
@@ -52,14 +74,13 @@ def get_base_ytdlp_options(cookiefile="cookies.txt"):
                                   'file_access': lambda n: 3,
                                   'extractor': lambda n: 3}
     }
-    
-    # Safe impersonate sync: matches wzml but avoids crashing if curl-cffi is missing in kpsmlx
-    try:
-        from yt_dlp.networking.impersonate import ImpersonateTarget
-        options['impersonate'] = ImpersonateTarget.from_str("chrome")
-    except Exception:
-        pass
-        
+
+    if cookiefile and ospath.isfile(cookiefile) and ospath.getsize(cookiefile) > 0:
+        options['cookiefile'] = cookiefile
+
+    if impersonate_target := resolve_impersonate_target("chrome"):
+        options['impersonate'] = impersonate_target
+
     return options
 
 class MyLogger:
@@ -353,6 +374,8 @@ class YoutubeDLHelper:
     def __set_options(self, options):
         options = options.split('|')
         for opt in options:
+            if not opt or ':' not in opt:
+                continue
             key, value = map(str.strip, opt.split(':', 1))
             if key == 'format' and value.startswith('ba/b-'):
                 continue
@@ -368,7 +391,12 @@ class YoutubeDLHelper:
             elif value.startswith(('{', '[', '(')) and value.endswith(('}', ']', ')')):
                 value = eval(value)
 
-            if key == 'postprocessors':
+            if key == 'impersonate':
+                if target := resolve_impersonate_target(value):
+                    self.opts[key] = target
+                else:
+                    LOGGER.warning(f"Ignoring unavailable yt-dlp impersonate target: {value}")
+            elif key == 'postprocessors':
                 if isinstance(value, list):
                     self.opts[key].extend(tuple(value))
                 elif isinstance(value, dict):
