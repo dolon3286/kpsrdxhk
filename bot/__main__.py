@@ -29,6 +29,7 @@ from .helper.telegram_helper.message_utils import sendMessage, editMessage, edit
 from .helper.telegram_helper.filters import CustomFilters
 from .helper.telegram_helper.button_build import ButtonMaker
 from .helper.listeners.aria2_listener import start_aria2_listener
+from .helper.mirror_utils.download_utils.yt_dlp_download import ensure_ytdlp_ejs
 from .helper.themes import BotTheme
 from .modules import authorize, clone, gd_count, gd_delete, gd_list, cancel_mirror, mirror_leech, status, torrent_search, torrent_select, ytdlp, \
                      rss, shell, eval, users_settings, bot_settings, speedtest, save_msg, images, anilist, mediainfo, mydramalist, gen_pyro_sess, \
@@ -243,7 +244,7 @@ async def log_check():
     
 
 async def main():
-    await gather(start_cleanup(), torrent_search.initiate_search_tools(), restart_notification(), search_images(), set_commands(bot), log_check())
+    await gather(start_cleanup(), torrent_search.initiate_search_tools(), restart_notification(), search_images(), set_commands(bot), log_check(), sync_to_async(ensure_ytdlp_ejs))
     await sync_to_async(start_aria2_listener, wait=False)
     
     bot.add_handler(MessageHandler(
