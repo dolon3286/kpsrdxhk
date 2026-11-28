@@ -412,6 +412,9 @@ EQUAL_SPLITS = EQUAL_SPLITS.lower() == 'true'
 MEDIA_GROUP = environ.get('MEDIA_GROUP', '')
 MEDIA_GROUP = MEDIA_GROUP.lower() == 'true'
 
+AUTO_ZIP_IMAGES = environ.get('AUTO_ZIP_IMAGES', 'true')
+AUTO_ZIP_IMAGES = AUTO_ZIP_IMAGES.lower() == 'true'
+
 BASE_URL_PORT = environ.get('BASE_URL_PORT', '')
 BASE_URL_PORT = 80 if len(BASE_URL_PORT) == 0 else int(BASE_URL_PORT)
 
@@ -604,6 +607,7 @@ config_dict = {'ANIME_TEMPLATE': ANIME_TEMPLATE,
                'AS_DOCUMENT': AS_DOCUMENT,
                'AUTHORIZED_CHATS': AUTHORIZED_CHATS,
                'AUTO_DELETE_MESSAGE_DURATION': AUTO_DELETE_MESSAGE_DURATION,
+               'AUTO_ZIP_IMAGES': AUTO_ZIP_IMAGES,
                'BASE_URL': BASE_URL,
                'BASE_URL_PORT': BASE_URL_PORT,
                'BLACKLIST_USERS': BLACKLIST_USERS,
