@@ -344,7 +344,8 @@ class TgUploader:
                 finally:
                     if not self.__is_cancelled and await aiopath.exists(self.__up_path) and \
                         (not self.__listener.seed or self.__listener.newDir or
-                         dirpath.endswith("/splited_files_mltb") or '/copied_mltb/' in self.__up_path):
+                         dirpath.endswith(("/splited_files_mltb", f"{ospath.sep}splited_files_mltb")) or
+                         '/copied_mltb/' in self.__up_path or f"{ospath.sep}copied_mltb{ospath.sep}" in self.__up_path):
                         await aioremove(self.__up_path)
         for key, value in list(self.__media_dict.items()):
             for subkey, msgs in list(value.items()):
@@ -509,7 +510,10 @@ class TgUploader:
             self.__retry_error = False
         except FloodWait as f:
             LOGGER.warning(str(f))
-            await sleep(f.value)
+            await sleep(f.value + 1)
+            if self.__is_cancelled:
+                return
+            return await self.__upload_file(cap_mono, file, force_document)
         except Exception as err:
             self.__retry_error = True
             if self.__thumb is None and thumb is not None and await aiopath.exists(thumb):
